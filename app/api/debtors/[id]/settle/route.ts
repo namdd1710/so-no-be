@@ -2,13 +2,21 @@ import { getCollections, withTransaction } from '@/lib/db';
 import { ApiError, json, readJson, requireAdmin, requireMutation, route } from '@/lib/http';
 import { checkSettlement, todayInTimeZone, watermarkOf } from '@/lib/ledger';
 import { findDebtorById } from '@/lib/service';
-import { parseString } from '@/lib/validate';
-import type { SettlementDoc } from '@/lib/types';
+import { parseAmount, parseString } from '@/lib/validate';
+import type { EntryDoc, SettlementDoc } from '@/lib/types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 type Context = { params: Promise<{ id: string }> };
+
+/** Danh mục của khoản "còn nợ" sinh ra khi chốt MỘT PHẦN. */
+const CARRY_CATEGORY = 'Còn nợ sau chốt';
+
+/** 4000000 → "4.000.000₫" (chỉ dùng cho ghi chú của khoản còn nợ). */
+function vnd(amount: number): string {
+  return `${amount.toLocaleString('vi-VN')}₫`;
+}
 
 /**
  * GET /api/debtors/:id/settle?periodEnd=YYYY-MM-DD — xem trước kỳ sẽ chốt.
@@ -61,7 +69,8 @@ export const GET = route<Context>(async (request, context) => {
  *
  * Chạy trong transaction: đọc lại W, tính tổng, insert settlement.
  * Nếu W đã đổi so với lúc mở dialog (`expectedWatermark`) → từ chối, yêu cầu tải lại.
- * KHÔNG xoá khoản nào — settlement chỉ là mốc thời gian.
+ * KHÔNG xoá khoản nào — settlement chỉ là mốc thời gian. Riêng chốt MỘT PHẦN
+ * (`amount` < tổng kỳ) thì phần còn nợ được ghi thêm thành một khoản mới.
  */
 export const POST = route<Context>(async (request, context) => {
   await requireAdmin(request);
@@ -73,6 +82,10 @@ export const POST = route<Context>(async (request, context) => {
   const body = await readJson(request);
   const today = todayInTimeZone();
   const periodEndRaw = parseString(body.periodEnd, { field: 'Ngày chốt', max: 10, required: true });
+
+  // `amount` = số tiền THỰC NHẬN, do chủ nợ tự điền. Không gửi → chốt đủ kỳ.
+  const paidInput =
+    body.amount === undefined || body.amount === null || body.amount === '' ? null : parseAmount(body.amount);
 
   const expectedRaw = body.expectedWatermark;
   const expectedWatermark =
@@ -107,19 +120,67 @@ export const POST = route<Context>(async (request, context) => {
     const check = checkSettlement(rows, existing, periodEndRaw, today);
     if (!check.ok) throw new ApiError(409, check.code, check.message);
 
+    const total = check.amount;
+    const received = paidInput === null ? total : paidInput;
+    if (received < 0) throw new ApiError(400, 'INVALID_AMOUNT', 'Số tiền đã nhận không được âm');
+    if (received === 0 && total > 0) {
+      throw new ApiError(400, 'INVALID_AMOUNT', 'Số tiền đã nhận phải lớn hơn 0');
+    }
+    if (received > total) {
+      throw new ApiError(409, 'AMOUNT_OVER_TOTAL', `Số tiền đã nhận không được lớn hơn tổng kỳ (${vnd(total)})`);
+    }
+    if (received !== total && total <= 0) {
+      throw new ApiError(400, 'INVALID_AMOUNT', 'Kỳ này không có số dư để nhận một phần');
+    }
+
+    const carriedAmount = total - received;
+    const settledAt = new Date();
     const doc: Omit<SettlementDoc, '_id'> = {
       debtorId: debtor._id,
       periodStart: check.periodStart,
       periodEnd: check.periodEnd,
-      amount: check.amount,
+      amount: received,
+      periodAmount: total,
+      carriedAmount,
+      carryEntryId: null,
       entryCount: check.entryCount,
       status: 'active',
       voidReason: null,
-      createdAt: new Date(),
+      createdAt: settledAt,
       voidedAt: null,
     };
     const result = await settlements.insertOne(doc as SettlementDoc, options);
-    return { settlement: { ...doc, _id: result.insertedId } as SettlementDoc, dayCount: check.dayCount };
+
+    let carryEntryId = null as SettlementDoc['carryEntryId'];
+    if (carriedAmount > 0) {
+      // Phần chưa nhận vẫn là nợ: ghi thành một khoản mới trong đúng ngày chốt.
+      // `createdAt` phải SAU giờ chốt — nếu không `isSettledEntry` coi nó thuộc kỳ
+      // đã chốt và phần nợ này biến mất khỏi sổ.
+      const carryAt = new Date(settledAt.getTime() + 1);
+      const carryDoc: Omit<EntryDoc, '_id'> = {
+        debtorId: debtor._id,
+        date: check.periodEnd,
+        category: CARRY_CATEGORY,
+        amount: carriedAmount,
+        unitAmount: carriedAmount,
+        quantity: 1,
+        entryType: 'single',
+        startDate: null,
+        carryOfSettlementId: result.insertedId,
+        note: `Còn lại sau chốt ngày ${check.periodEnd} — đã nhận ${vnd(received)}/${vnd(total)}`,
+        createdAt: carryAt,
+        updatedAt: carryAt,
+        deletedAt: null,
+      };
+      const carry = await entries.insertOne(carryDoc as EntryDoc, options);
+      carryEntryId = carry.insertedId;
+      await settlements.updateOne({ _id: result.insertedId }, { $set: { carryEntryId } }, options);
+    }
+
+    return {
+      settlement: { ...doc, carryEntryId, _id: result.insertedId } as SettlementDoc,
+      dayCount: check.dayCount,
+    };
   });
 
   return json(
@@ -129,6 +190,8 @@ export const POST = route<Context>(async (request, context) => {
         periodStart: settlement.settlement.periodStart,
         periodEnd: settlement.settlement.periodEnd,
         amount: settlement.settlement.amount,
+        periodAmount: settlement.settlement.periodAmount ?? settlement.settlement.amount,
+        carriedAmount: settlement.settlement.carriedAmount ?? 0,
         entryCount: settlement.settlement.entryCount,
         dayCount: settlement.dayCount,
         status: settlement.settlement.status,

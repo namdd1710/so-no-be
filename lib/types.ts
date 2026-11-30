@@ -49,6 +49,12 @@ export type EntryDoc = {
    * Khoản một ngày thì không có field này.
    */
   startDate?: string | null;
+  /**
+   * Id của lần chốt đã sinh ra khoản này: khi chốt MỘT PHẦN, phần chưa nhận
+   * được ghi lại thành khoản mới để sổ vẫn phản ánh đúng số đang nợ.
+   * Khoản này chỉ đọc — muốn đổi thì huỷ lần chốt đó.
+   */
+  carryOfSettlementId?: ObjectId | null;
   note: string;
   createdAt: Date;
   updatedAt: Date;
@@ -60,7 +66,14 @@ export type SettlementDoc = {
   debtorId: ObjectId;
   periodStart: string | null;
   periodEnd: string;
+  /** Số tiền THỰC NHẬN của lần chốt (chốt đủ thì bằng tổng kỳ). */
   amount: number;
+  /** Tổng kỳ tính được lúc chốt. Bản ghi cũ không có → coi như bằng `amount`. */
+  periodAmount?: number;
+  /** Phần chưa nhận, đã ghi thành khoản "còn nợ" (0 = chốt đủ). */
+  carriedAmount?: number;
+  /** Id khoản "còn nợ" sinh ra khi chốt một phần — huỷ chốt thì xoá kèm. */
+  carryEntryId?: ObjectId | null;
   entryCount: number;
   status: 'active' | 'void';
   voidReason: string | null;
@@ -104,6 +117,8 @@ export type EntryJson = {
   /** `null` với khoản một ngày; với khoảng thì bằng `date` (ngày kết thúc). */
   endDate: string | null;
   note: string;
+  /** Có giá trị khi khoản này do một lần chốt MỘT PHẦN sinh ra (khoản còn nợ). */
+  carryOfSettlementId: string | null;
   editable: boolean;
   createdAt: string;
   updatedAt: string;
@@ -113,7 +128,12 @@ export type SettlementJson = {
   id: string;
   periodStart: string | null;
   periodEnd: string;
+  /** Số tiền thực nhận. */
   amount: number;
+  /** Tổng kỳ lúc chốt (bằng `amount` với lần chốt đủ). */
+  periodAmount: number;
+  /** Phần còn nợ đã chuyển thành khoản mới (0 = chốt đủ). */
+  carriedAmount: number;
   entryCount: number;
   status: 'active' | 'void';
   voidReason: string | null;
@@ -278,7 +298,16 @@ export type PublicLedgerResponse = {
       note: string;
     }[];
   }[];
-  settlements: { id: string; periodStart: string | null; periodEnd: string; amount: number; entryCount: number; createdAt: string }[];
+  settlements: {
+    id: string;
+    periodStart: string | null;
+    periodEnd: string;
+    amount: number;
+    periodAmount: number;
+    carriedAmount: number;
+    entryCount: number;
+    createdAt: string;
+  }[];
   month: string | null;
   status: 'unsettled' | 'settled' | 'all';
   from: string | null;

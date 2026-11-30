@@ -68,6 +68,8 @@ export function toSettlementJson(doc: SettlementDoc): SettlementJson {
     periodStart: doc.periodStart,
     periodEnd: doc.periodEnd,
     amount: doc.amount,
+    periodAmount: doc.periodAmount ?? doc.amount,
+    carriedAmount: doc.carriedAmount ?? 0,
     entryCount: doc.entryCount,
     status: doc.status,
     voidReason: doc.voidReason ?? null,
@@ -89,7 +91,9 @@ function toEntryJson(doc: EntryDoc, watermark: Watermark | null): EntryJson {
     startDate: doc.startDate ?? null,
     endDate: doc.startDate ? doc.date : null,
     note: doc.note ?? '',
-    editable: !isSettledEntry(doc, watermark),
+    // Khoản "còn nợ" do chốt một phần sinh ra thì luôn chỉ đọc.
+    carryOfSettlementId: doc.carryOfSettlementId ? doc.carryOfSettlementId.toString() : null,
+    editable: !doc.carryOfSettlementId && !isSettledEntry(doc, watermark),
     createdAt: iso(doc.createdAt) ?? '',
     updatedAt: iso(doc.updatedAt) ?? '',
   };
@@ -494,6 +498,8 @@ export async function loadPublicLedger(code: string, query: LedgerQueryInput = {
         periodStart: doc.periodStart,
         periodEnd: doc.periodEnd,
         amount: doc.amount,
+        periodAmount: doc.periodAmount ?? doc.amount,
+        carriedAmount: doc.carriedAmount ?? 0,
         entryCount: doc.entryCount,
         createdAt: iso(doc.createdAt) ?? '',
       })),

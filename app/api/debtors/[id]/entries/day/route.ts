@@ -52,6 +52,15 @@ export const PATCH = route<Context>(async (request, context) => {
   const docs = await entries.find({ debtorId: debtor._id, date: fromDate, deletedAt: null }).toArray();
   if (docs.length === 0) throw new ApiError(404, 'NOT_FOUND', 'Ngày này không có khoản nào để sửa');
 
+  // Khoản "còn nợ" gắn với một lần chốt nên không dời/đổi ngày tự do được.
+  if (docs.some((doc) => doc.carryOfSettlementId)) {
+    throw new ApiError(
+      409,
+      'CARRY_ENTRY',
+      'Ngày này có khoản còn nợ do chốt một phần sinh ra. Huỷ lần chốt đó nếu muốn thay đổi.',
+    );
+  }
+
   // Kiểm từng khoản: khoản tạo sau lúc chốt trong cùng ngày chốt vẫn sửa được.
   for (const doc of docs) {
     for (const guardDate of new Set([fromDate, toDate])) {

@@ -63,7 +63,9 @@ export const POST = route(async (request) => {
 
   for (const doc of docs) {
     const watermark = watermarkByDebtor.get(doc.debtorId.toString()) ?? null;
-    if (isSettledEntry(doc, watermark)) {
+    if (doc.carryOfSettlementId) {
+      skipped.push({ id: doc._id.toString(), reason: 'là khoản còn nợ do chốt một phần sinh ra' });
+    } else if (isSettledEntry(doc, watermark)) {
       skipped.push({ id: doc._id.toString(), reason: `thuộc kỳ đã chốt đến ${watermark!.date}` });
     } else {
       deletable.push(doc._id);

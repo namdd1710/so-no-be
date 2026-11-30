@@ -33,6 +33,14 @@ export const PATCH = route<Context>(async (request, context) => {
   const { id } = await context.params;
   const { entry, cutoff } = await loadEntry(id);
 
+  if (entry.carryOfSettlementId) {
+    throw new ApiError(
+      409,
+      'CARRY_ENTRY',
+      'Khoản còn nợ này do lần chốt một phần sinh ra. Huỷ lần chốt đó nếu muốn thay đổi.',
+    );
+  }
+
   if (isSettledEntry(entry, cutoff)) {
     throw new ApiError(
       409,
@@ -128,6 +136,14 @@ export const DELETE = route<Context>(async (request, context) => {
 
   const { id } = await context.params;
   const { entry, cutoff } = await loadEntry(id);
+
+  if (entry.carryOfSettlementId) {
+    throw new ApiError(
+      409,
+      'CARRY_ENTRY',
+      'Khoản còn nợ này do lần chốt một phần sinh ra. Huỷ lần chốt đó nếu muốn thay đổi.',
+    );
+  }
 
   if (isSettledEntry(entry, cutoff)) {
     throw new ApiError(
