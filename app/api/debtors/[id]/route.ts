@@ -71,7 +71,10 @@ export const PATCH = route<Context>(async (request, context) => {
     update.note = note || null;
   }
   // Ngày hẹn trả tổng nợ: gửi null/'' để bỏ hẹn.
-  if ('dueDate' in body) update.dueDate = parseDueDate(body.dueDate);
+  if ('dueDate' in body) {
+    update.dueDate = parseDueDate(body.dueDate);
+    update.dueDateUpdatedAt = new Date();
+  }
 
   const archived = parseBooleanish(body.archived);
   if (archived !== null) {

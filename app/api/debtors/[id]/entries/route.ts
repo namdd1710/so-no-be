@@ -1,7 +1,7 @@
 import { getCollections } from '@/lib/db';
 import { ApiError, json, readJson, requireAdmin, requireMutation, route } from '@/lib/http';
 import { MAX_RANGE_DAYS, checkEntryWritable, daysInRange, todayInTimeZone, watermarkCutoff } from '@/lib/ledger';
-import { findDebtorById, loadLedger, rememberCategoryPrices, toObjectId } from '@/lib/service';
+import { clearSettledDueDate, findDebtorById, loadLedger, rememberCategoryPrices, toObjectId } from '@/lib/service';
 import { parseAmount, parseEntryDate, parseLedgerQuery, parseQuantity, parseString } from '@/lib/validate';
 import type { EntryDoc, EntryType } from '@/lib/types';
 
@@ -129,6 +129,16 @@ export const POST = route<Context>(async (request, context) => {
     updatedAt: now,
     deletedAt: null,
   }));
+
+  // Sổ cũ đã hết nợ có thể còn giữ hẹn: dọn trước khi thêm để hẹn đó không
+  // áp sang khoản mới, kể cả khi chưa mở sổ/danh sách từ lúc nâng phiên bản.
+  if (debtor.dueDate && watermark) {
+    const existing = await entries
+      .find({ debtorId: debtor._id, deletedAt: null, date: { $lte: today } })
+      .project<{ date: string; amount: number; createdAt: Date }>({ date: 1, amount: 1, createdAt: 1 })
+      .toArray();
+    await clearSettledDueDate(debtor, existing, settlementDocs, today);
+  }
 
   const result = await entries.insertMany(docs as EntryDoc[]);
   // Nhớ đơn giá theo danh mục dùng chung để lần sau chọn là tự điền.

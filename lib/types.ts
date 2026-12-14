@@ -21,9 +21,11 @@ export type DebtorDoc = {
   archivedAt: Date | null;
   /**
    * Ngày con nợ hẹn trả phần CHƯA TRẢ (tổng cả sổ, không phải từng khoản).
-   * `null`/không có = chưa hẹn. Cho phép ngày ở tương lai.
+   * `null`/không có = chưa hẹn. Tự bỏ khi chốt hết nợ.
    */
   dueDate?: string | null;
+  /** Lúc đặt/bỏ hẹn, để phân biệt hẹn mới với hẹn cũ còn sót sau tất toán. */
+  dueDateUpdatedAt?: Date | null;
 };
 
 export type EntryDoc = {

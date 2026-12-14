@@ -7,6 +7,7 @@
  * rồi chạy kịch bản BRIEF §12 qua HTTP thật.
  */
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import { MongoClient, ObjectId } from 'mongodb';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -83,6 +84,8 @@ process.on('SIGINT', () => {
 const mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } });
 const uri = mongo.getUri();
 console.log('Mongo in-memory:', uri);
+const fixtureClient = new MongoClient(uri);
+const fixtureDebtors = fixtureClient.db('so_no_test').collection('debtors');
 
 const server = spawn(process.execPath, ['node_modules/next/dist/bin/next', 'dev', '-p', String(PORT)], {
   cwd: process.cwd(),
@@ -289,6 +292,102 @@ try {
   const afterDelete = await api('GET', `/api/debtors/${debtor.id}`);
   check('khoản đã xoá biến khỏi tổng', afterDelete.json?.totals?.unsettled === 130000, afterDelete.json?.totals);
 
+  console.log('\n=== Hẹn trả kết thúc khi tất toán ===');
+  const scheduled = await api('POST', '/api/debtors', { name: 'Hẹn trả — tất toán', dueDate: yesterday });
+  const scheduledId = scheduled.json.debtor.id;
+  const scheduledPath = `/api/debtors/${scheduledId}`;
+  const scheduledFilter = { _id: new ObjectId(scheduledId) };
+  const rangeDebt = await api('POST', `${scheduledPath}/entries`, {
+    fromDate: twoDaysAgo, toDate: yesterday, category: 'Nợ theo khoảng', amount: 100000,
+  });
+  check('thêm khoản theo khoảng có hẹn đã quá hạn → 201', rangeDebt.status === 201, rangeDebt.json);
+  const beforePayoff = await api('GET', scheduledPath);
+  check('chưa tất toán vẫn giữ ngày hẹn', beforePayoff.json?.debtor?.dueDate === yesterday, beforePayoff.json?.debtor);
+
+  // Chốt ngày cũ cũng phải xóa hẹn nếu toàn bộ sổ đã hết nợ.
+  const payoff = await api('POST', `${scheduledPath}/settle`, { periodEnd: yesterday });
+  check('chốt hết khoản theo khoảng → 201', payoff.status === 201, payoff.json);
+  const afterPayoff = await api('GET', `${scheduledPath}?month=2020-01`);
+  check('tất toán về 0 → không còn ngày hẹn, kể cả khi lọc tháng rỗng',
+    afterPayoff.json?.totals?.unsettled === 0 && afterPayoff.json?.debtor?.dueDate === null, afterPayoff.json);
+  const paidStored = await fixtureDebtors.findOne(scheduledFilter);
+  check('ngày hẹn được xóa trong DB khi chốt, không chỉ ẩn trên giao diện', paidStored?.dueDate === null, paidStored);
+  const paidList = await api('GET', '/api/debtors');
+  check('danh sách con nợ cũng hết hẹn sau tất toán',
+    paidList.json?.debtors?.find((d) => d.id === scheduledId)?.dueDate === null, paidList.json);
+
+  const borrowAgain = await api('POST', `${scheduledPath}/entries`, { date: yesterday, category: 'Vay lại cùng ngày chốt', amount: 25000 });
+  check('vay lại cùng ngày sau tất toán → 201', borrowAgain.status === 201, borrowAgain.json);
+  const afterBorrow = await api('GET', scheduledPath);
+  check('khoản mới không dùng lại hẹn cũ',
+    afterBorrow.json?.totals?.unsettled === 25000 && afterBorrow.json?.debtor?.dueDate === null, afterBorrow.json);
+  const newDueDate = new Date(`${today}T12:00:00Z`);
+  newDueDate.setUTCDate(newDueDate.getUTCDate() + 14);
+  const nextDue = newDueDate.toISOString().slice(0, 10);
+  const rescheduled = await api('PATCH', scheduledPath, { dueDate: nextDue });
+  check('có thể đặt lịch hẹn mới cho khoản mới', rescheduled.json?.debtor?.dueDate === nextDue, rescheduled.json);
+  const afterReschedule = await api('GET', scheduledPath);
+  check('lịch hẹn mới được giữ sau tải lại', afterReschedule.json?.debtor?.dueDate === nextDue, afterReschedule.json);
+  await api('POST', `${scheduledPath}/settle`, { periodEnd: yesterday });
+
+  // Mô phỏng sổ đã tất toán bằng phiên bản cũ nhưng còn lưu hẹn quá hạn.
+  async function staleDueDate() {
+    await fixtureDebtors.updateOne(scheduledFilter, { $set: { dueDate: yesterday }, $unset: { dueDateUpdatedAt: '' } });
+  }
+  await staleDueDate();
+  const legacyDetail = await api('GET', scheduledPath);
+  check('sổ đã tất toán trước bản sửa cũng ngừng báo hẹn cũ', legacyDetail.json?.debtor?.dueDate === null, legacyDetail.json);
+  check('đọc sổ cũ sửa luôn hẹn lỗi trong DB', (await fixtureDebtors.findOne(scheduledFilter))?.dueDate === null);
+  await staleDueDate();
+  const legacyList = await api('GET', '/api/debtors');
+  check('danh sách tự bỏ hẹn cũ ở sổ đã tất toán',
+    legacyList.json?.debtors?.find((d) => d.id === scheduledId)?.dueDate === null, legacyList.json);
+  await staleDueDate();
+  const legacyBorrow = await api('POST', `${scheduledPath}/entries`, { date: today, category: 'Vay lại không mở sổ trước', amount: 40000 });
+  const legacyBorrowLedger = await api('GET', scheduledPath);
+  check('sổ cũ vay tiếp trực tiếp cũng không hồi sinh hẹn cũ',
+    legacyBorrow.status === 201 && legacyBorrowLedger.json?.totals?.unsettled === 40000 && legacyBorrowLedger.json?.debtor?.dueDate === null,
+    legacyBorrowLedger.json);
+  await api('POST', `${scheduledPath}/settle`, { periodEnd: today });
+  await api('PATCH', scheduledPath, { dueDate: nextDue });
+  const plannedDate = await api('GET', scheduledPath);
+  const plannedList = await api('GET', '/api/debtors');
+  check('hẹn mới đặt sau tất toán được giữ, kể cả trước khi ghi khoản tiếp theo',
+    plannedDate.json?.debtor?.dueDate === nextDue && plannedList.json?.debtors?.find((d) => d.id === scheduledId)?.dueDate === nextDue,
+    plannedDate.json);
+  await api('POST', `${scheduledPath}/entries`, { date: today, category: 'Khoản đã hẹn mới', amount: 30000 });
+  check('thêm khoản tiếp theo giữ đúng hẹn mới', (await api('GET', scheduledPath)).json?.debtor?.dueDate === nextDue);
+
+  console.log('\n=== Còn dư nợ thì giữ lịch hẹn ===');
+  const partlyScheduled = await api('POST', '/api/debtors', { name: 'Hẹn trả — còn dư nợ', dueDate: yesterday });
+  const partialPath = `/api/debtors/${partlyScheduled.json.debtor.id}`;
+  await api('POST', `${partialPath}/entries`, { date: yesterday, category: 'Khoản kỳ cũ', amount: 100000 });
+  await api('POST', `${partialPath}/entries`, { date: today, category: 'Khoản sau ngày chốt', amount: 50000 });
+  await api('POST', `${partialPath}/settle`, { periodEnd: yesterday });
+  const olderPeriodPaid = await api('GET', `${partialPath}?to=${yesterday}`);
+  check('trả đủ kỳ cũ nhưng còn khoản sau ngày chốt → giữ hẹn',
+    olderPeriodPaid.json?.totals?.unsettled === 50000 && olderPeriodPaid.json?.debtor?.dueDate === yesterday, olderPeriodPaid.json);
+  const partialPayment = await api('POST', `${partialPath}/settle`, { periodEnd: today, amount: 20000 });
+  const afterPartialPayment = await api('GET', partialPath);
+  check('trả một phần còn 30000 → giữ hẹn cho khoản còn nợ',
+    partialPayment.status === 201 && afterPartialPayment.json?.totals?.unsettled === 30000 && afterPartialPayment.json?.debtor?.dueDate === yesterday,
+    afterPartialPayment.json);
+  const invalidPayment = await api('POST', `${partialPath}/settle`, { periodEnd: today, amount: 40000 });
+  check('chốt thất bại không làm mất lịch hẹn', invalidPayment.status === 409 && (await api('GET', partialPath)).json?.debtor?.dueDate === yesterday, invalidPayment.json);
+  await api('POST', `${partialPath}/settle`, { periodEnd: today });
+  const afterFinalPayment = await api('GET', partialPath);
+  check('trả hết khoản còn nợ → xóa hẹn',
+    afterFinalPayment.json?.totals?.unsettled === 0 && afterFinalPayment.json?.debtor?.dueDate === null, afterFinalPayment.json);
+
+  const netZero = await api('POST', '/api/debtors', { name: 'Hẹn trả — kỳ tổng bằng 0', dueDate: yesterday });
+  const netZeroPath = `/api/debtors/${netZero.json.debtor.id}`;
+  await api('POST', `${netZeroPath}/entries`, { date: yesterday, items: [
+    { category: 'Nợ', amount: 10000 }, { category: 'Giảm nợ', amount: -10000 },
+  ] });
+  const netZeroSettlement = await api('POST', `${netZeroPath}/settle`, { periodEnd: yesterday });
+  check('chốt kỳ các khoản bù nhau về 0 cũng xóa hẹn',
+    netZeroSettlement.status === 201 && (await api('GET', netZeroPath)).json?.debtor?.dueDate === null, netZeroSettlement.json);
+
   console.log('\n=== Quên mật khẩu (cần recovery key) ===');
   const noKey = await api('POST', '/api/auth/password', { newPassword: NEW_PASSWORD });
   check('thiếu khoá khôi phục → 400', noKey.status === 400, noKey.json);
@@ -328,6 +427,7 @@ try {
   console.error(logs.join(''));
 } finally {
   server.kill();
+  await fixtureClient.close();
   await mongo.stop();
   restoreEnv();
 }

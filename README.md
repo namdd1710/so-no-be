@@ -92,6 +92,11 @@ Toàn bộ nằm trong `lib/ledger.ts` (hàm thuần, có test):
 - Chốt ngày `D`: kỳ `(W, D]`, `W ≤ D ≤ T`, kỳ rỗng thì từ chối.
 - Huỷ chốt: `status = 'void'` + `voidReason`, **không xoá** bản ghi; `W` tự lùi.
 - Mọi tổng đều tính lại từ `entries`; `settlement.amount` chỉ là snapshot lịch sử.
+- Ngày hẹn trả (`dueDate`) áp cho tổng nợ chưa trả. Chốt hết nợ (số dư ≤ 0)
+  tự bỏ hẹn trong cùng transaction; chốt một phần hoặc còn khoản sau ngày chốt
+  thì giữ hẹn. Khoản phát sinh mới chỉ có hẹn khi admin đặt lại. Sổ đã tất toán
+  ở phiên bản cũ được tự dọn hẹn còn sót khi đọc danh sách/sổ hoặc trước khi thêm
+  khoản mới; `dueDateUpdatedAt` giúp giữ các hẹn mới đặt sau lần chốt gần nhất.
 
 Ghi chú triển khai (chặt hơn BRIEF một chút, để sổ không bao giờ lệch):
 

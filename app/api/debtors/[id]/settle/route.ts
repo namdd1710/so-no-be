@@ -1,6 +1,6 @@
 import { getCollections, withTransaction } from '@/lib/db';
 import { ApiError, json, readJson, requireAdmin, requireMutation, route } from '@/lib/http';
-import { checkSettlement, todayInTimeZone, watermarkOf } from '@/lib/ledger';
+import { checkSettlement, todayInTimeZone, unsettled, watermarkOf } from '@/lib/ledger';
 import { findDebtorById } from '@/lib/service';
 import { parseAmount, parseString } from '@/lib/validate';
 import type { EntryDoc, SettlementDoc } from '@/lib/types';
@@ -94,7 +94,7 @@ export const POST = route<Context>(async (request, context) => {
   if (periodEndRaw > today) throw new ApiError(400, 'FUTURE_DATE', 'Ngày chốt không được ở tương lai');
 
   const settlement = await withTransaction(async (session) => {
-    const { entries, settlements } = await getCollections();
+    const { debtors, entries, settlements } = await getCollections();
     const options = session ? { session } : {};
 
     const existing = await settlements
@@ -113,7 +113,8 @@ export const POST = route<Context>(async (request, context) => {
     }
 
     const rows = await entries
-      .find({ debtorId: debtor._id, deletedAt: null, date: { $lte: periodEndRaw } }, options)
+      // Đọc cả sổ để biết sau chốt còn nợ không, kể cả các khoản sau ngày chốt.
+      .find({ debtorId: debtor._id, deletedAt: null, date: { $lte: today } }, options)
       .project<{ date: string; amount: number; createdAt: Date }>({ date: 1, amount: 1, createdAt: 1 })
       .toArray();
 
@@ -175,6 +176,17 @@ export const POST = route<Context>(async (request, context) => {
       const carry = await entries.insertOne(carryDoc as EntryDoc, options);
       carryEntryId = carry.insertedId;
       await settlements.updateOne({ _id: result.insertedId }, { $set: { carryEntryId } }, options);
+    }
+
+    // Hẹn trả chỉ áp cho phần đang nợ. Chốt hết thì bỏ hẹn ngay trong cùng
+    // transaction; chốt một phần hoặc còn khoản sau ngày chốt thì giữ hẹn.
+    const remaining = unsettled(rows, { date: check.periodEnd, at: settledAt }, today) + carriedAmount;
+    if (remaining <= 0) {
+      await debtors.updateOne(
+        { _id: debtor._id },
+        { $set: { dueDate: null, dueDateUpdatedAt: settledAt } },
+        options,
+      );
     }
 
     return {

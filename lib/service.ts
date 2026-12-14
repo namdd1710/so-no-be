@@ -16,7 +16,9 @@ import {
   todayInTimeZone,
   unsettled,
   watermarkCutoff,
+  type LedgerEntry,
   type Watermark,
+  type WatermarkSource,
   latestActiveSettlement,
   isValidMonth,
   paginateDayGroups,
@@ -113,6 +115,34 @@ export async function findDebtorByCode(code: string): Promise<DebtorDoc | null> 
   return debtors.findOne({ accessCode: code, active: true });
 }
 
+/**
+ * Sổ đã tất toán bằng phiên bản cũ có thể còn giữ ngày hẹn. Bỏ hẹn đó khi
+ * đọc sổ/danh sách hoặc trước khi thêm nợ, để khoản mới không nhận hẹn cũ.
+ * Hẹn được đặt mới sau lần chốt gần nhất vẫn giữ nguyên, kể cả khi chưa có nợ.
+ */
+export async function clearSettledDueDate(
+  debtor: DebtorDoc,
+  entries: LedgerEntry[],
+  settlements: WatermarkSource[],
+  today: string,
+): Promise<DebtorDoc> {
+  if (!debtor.dueDate) return debtor;
+  const latest = latestActiveSettlement(settlements);
+  if (!latest || unsettled(entries, watermarkCutoff(settlements), today) > 0) return debtor;
+  if (debtor.dueDateUpdatedAt && (
+    !latest.createdAt || debtor.dueDateUpdatedAt.getTime() >= new Date(latest.createdAt).getTime()
+  )) return debtor;
+
+  const { debtors } = await getCollections();
+  const updated = await debtors.findOneAndUpdate(
+    { _id: debtor._id, dueDate: debtor.dueDate, dueDateUpdatedAt: debtor.dueDateUpdatedAt ?? null },
+    { $set: { dueDate: null, dueDateUpdatedAt: new Date() } },
+    { returnDocument: 'after' },
+  );
+  // Có người vừa đặt hẹn mới thì không ghi đè hoặc trả lại hẹn cũ.
+  return updated ?? (await debtors.findOne({ _id: debtor._id })) ?? debtor;
+}
+
 function summarise(
   debtor: DebtorDoc,
   entries: { date: string; amount: number; createdAt?: Date | null }[],
@@ -190,9 +220,12 @@ export async function listDebtors(options: ListDebtorsOptions = {}): Promise<Deb
     else settlementsByDebtor.set(key, [row]);
   }
 
-  const summaries = docs.map((doc) =>
-    summarise(doc, entriesByDebtor.get(doc._id.toString()) ?? [], settlementsByDebtor.get(doc._id.toString()) ?? [], today),
-  );
+  const summaries = await Promise.all(docs.map(async (doc) => {
+    const debtorEntries = entriesByDebtor.get(doc._id.toString()) ?? [];
+    const debtorSettlements = settlementsByDebtor.get(doc._id.toString()) ?? [];
+    const current = await clearSettledDueDate(doc, debtorEntries, debtorSettlements, today);
+    return summarise(current, debtorEntries, debtorSettlements, today);
+  }));
 
   // Sổ nợ: ai nợ nhiều nhất lên đầu. Cùng số tiền thì xếp theo tên cho ổn định
   // (và để kết quả không nhảy qua lại giữa các lần tải).
@@ -377,7 +410,8 @@ export async function loadLedger(debtorId: string, query: LedgerQueryInput = {})
     .sort((a, b) => a.name.localeCompare(b.name, 'vi'));
   const categories = categoryDefaults.map((item) => item.name);
 
-  const summary = summarise(debtor, entryDocs, settlementDocs, today);
+  const currentDebtor = await clearSettledDueDate(debtor, entryDocs, settlementDocs, today);
+  const summary = summarise(currentDebtor, entryDocs, settlementDocs, today);
   const active = settlementDocs.filter((s) => s.status === 'active');
 
   return {

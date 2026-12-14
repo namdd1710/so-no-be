@@ -39,15 +39,17 @@ export const POST = route(async (request: Request) => {
   // Sinh mã tới khi không trùng (index unique là chốt chặn cuối).
   let created: DebtorDoc | null = null;
   for (let attempt = 0; attempt < 5 && !created; attempt += 1) {
+    const now = new Date();
     const doc: Omit<DebtorDoc, '_id'> = {
       name,
       phone: phone || null,
       note: note || null,
       accessCode: generateAccessCode(),
       active: true,
-      createdAt: new Date(),
+      createdAt: now,
       archivedAt: null,
       dueDate,
+      dueDateUpdatedAt: dueDate ? now : null,
     };
     try {
       const result = await debtors.insertOne(doc as DebtorDoc);
