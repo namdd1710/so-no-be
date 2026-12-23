@@ -10,8 +10,6 @@ import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { MongoClient, ObjectId } from 'mongodb';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const PORT = 3101;
@@ -64,23 +62,8 @@ function todayVN() {
   return `${get('year')}-${get('month')}-${get('day')}`;
 }
 
-// Next nạp `.env.local` của project; tạm cất đi để test dùng đúng env bên dưới.
-const envLocal = path.join(process.cwd(), '.env.local');
-const envBackup = path.join(process.cwd(), '.env.local.integration-backup');
-let envMoved = false;
-if (fs.existsSync(envLocal)) {
-  fs.renameSync(envLocal, envBackup);
-  envMoved = true;
-}
-function restoreEnv() {
-  if (envMoved && fs.existsSync(envBackup)) fs.renameSync(envBackup, envLocal);
-  envMoved = false;
-}
-process.on('SIGINT', () => {
-  restoreEnv();
-  process.exit(130);
-});
-
+// Các biến môi trường truyền cho process được ưu tiên hơn `.env.local`.
+// Không dời/sửa cấu hình thật của project trong lúc kiểm thử.
 const mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } });
 const uri = mongo.getUri();
 console.log('Mongo in-memory:', uri);
@@ -93,6 +76,7 @@ const server = spawn(process.execPath, ['node_modules/next/dist/bin/next', 'dev'
     ...process.env,
     MONGODB_URI: uri,
     MONGODB_DB: 'so_no_test',
+    MONGODB_DNS_SERVERS: '',
     ADMIN_PASSWORD: PASSWORD,
     ADMIN_RECOVERY_KEY: RECOVERY_KEY,
     SESSION_SECRET: randomBytes(32).toString('hex'),
@@ -182,11 +166,15 @@ try {
   check('số tiền 0 → 400', zero.status === 400, zero.json);
 
   const negative = await api('POST', `/api/debtors/${debtor.id}/entries`, { date: today, category: 'Trả trước', amount: -20000 });
-  check('khoản âm được phép → 201', negative.status === 201, negative.json);
+  check('số nhập âm bị từ chối → 400', negative.status === 400, negative.json);
+  const deduction = await api('POST', `/api/debtors/${debtor.id}/entries`, { date: today, category: 'Trả trước', amount: 20000, entryKind: 'deduction' });
+  check('khoản trừ nhập số dương → 201', deduction.status === 201 && deduction.json?.entry?.amount === 20000 && deduction.json?.entry?.entryKind === 'deduction', deduction.json);
+  check('tổng tạo khoản trừ tự mang dấu âm', deduction.json?.createdTotal === -20000 && deduction.json?.createdDeduction === 20000, deduction.json);
 
   const ledger = await api('GET', `/api/debtors/${debtor.id}`);
   check('tổng chưa trả = 35000 + 120000 - 20000', ledger.json?.totals?.unsettled === 135000, ledger.json?.totals);
   check('nhóm theo ngày, mới nhất trước', ledger.json?.groups?.[0]?.date === today, ledger.json?.groups?.map((g) => g.date));
+  check('tổng tách nợ 155000 và khoản trừ 20000', ledger.json?.totals?.unsettledDebt === 155000 && ledger.json?.totals?.unsettledDeduction === 20000, ledger.json?.totals);
 
   console.log('\n=== Trang công khai ===');
   const pub = await api('GET', `/api/public/${debtor.accessCode}`, undefined, { cookie: '' });
@@ -382,11 +370,86 @@ try {
   const netZero = await api('POST', '/api/debtors', { name: 'Hẹn trả — kỳ tổng bằng 0', dueDate: yesterday });
   const netZeroPath = `/api/debtors/${netZero.json.debtor.id}`;
   await api('POST', `${netZeroPath}/entries`, { date: yesterday, items: [
-    { category: 'Nợ', amount: 10000 }, { category: 'Giảm nợ', amount: -10000 },
+    { category: 'Nợ', amount: 10000, entryKind: 'debt' }, { category: 'Giảm nợ', amount: 10000, entryKind: 'deduction' },
   ] });
   const netZeroSettlement = await api('POST', `${netZeroPath}/settle`, { periodEnd: yesterday });
   check('chốt kỳ các khoản bù nhau về 0 cũng xóa hẹn',
     netZeroSettlement.status === 201 && (await api('GET', netZeroPath)).json?.debtor?.dueDate === null, netZeroSettlement.json);
+
+  console.log('\n=== Phân loại khoản nợ / khoản trừ ===');
+  const typed = await api('POST', '/api/debtors', { name: 'Kiểm thử khoản trừ' });
+  const typedId = typed.json.debtor.id;
+  const typedPath = `/api/debtors/${typedId}`;
+  const typedPublicPath = `/api/public/${typed.json.debtor.accessCode}`;
+  const typedItems = await api('POST', `${typedPath}/entries`, {
+    fromDate: yesterday, toDate: today, items: [
+      { category: 'Nợ mẫu phân loại', unitAmount: 50000, quantity: 2, entryKind: 'debt' },
+      { category: 'Đặt đồ ăn giúp', unitAmount: 15000, quantity: 2, entryKind: 'deduction' },
+    ],
+  });
+  check('thêm đồng thời nợ + khoản trừ theo khoảng, tổng đúng 70000',
+    typedItems.status === 201 && typedItems.json?.createdTotal === 70000 && typedItems.json?.createdCount === 2, typedItems.json);
+  check('loại giao dịch độc lập với loại khoảng ngày', typedItems.json?.entries?.every((e) => e.entryType === 'range' && e.startDate === yesterday && e.amount > 0), typedItems.json);
+  const typedDeductionId = typedItems.json.entries[1].id;
+  const typedLedger = await api('GET', typedPath);
+  const typedPublic = await api('GET', typedPublicPath, undefined, { cookie: '' });
+  check('admin và công khai phân rã tổng nợ 100000 - khoản trừ 30000',
+    [typedLedger, typedPublic].every((r) => r.json?.totals?.unsettled === 70000 && r.json?.totals?.unsettledDebt === 100000 && r.json?.totals?.unsettledDeduction === 30000), typedPublic.json?.totals);
+  check('tổng nhóm ngày dùng dấu và có phân rã', typedLedger.json?.groups?.[0]?.total === 70000 && typedLedger.json?.groups?.[0]?.debtTotal === 100000 && typedLedger.json?.groups?.[0]?.deductionTotal === 30000, typedLedger.json?.groups);
+  const typedList = await api('GET', '/api/debtors');
+  check('danh sách con nợ tính khoản trừ đúng', typedList.json?.debtors?.find((d) => d.id === typedId)?.unsettled === 70000, typedList.json);
+  const filteredTyped = await api('GET', `${typedPath}?month=${today.slice(0, 7)}`);
+  check('lọc tháng giữ phân rã tổng trước phân trang', filteredTyped.json?.totals?.monthDebt === 100000 && filteredTyped.json?.totals?.monthDeduction === 30000 && filteredTyped.json?.totals?.monthTotal === 70000, filteredTyped.json?.totals);
+  const typedPreview = await api('GET', `${typedPath}/settle?periodEnd=${today}`);
+  check('preview chốt tính nợ - trừ trước khi nhận tiền', typedPreview.json?.amount === 70000 && typedPreview.json?.debtTotal === 100000 && typedPreview.json?.deductionTotal === 30000, typedPreview.json);
+
+  const invalidKind = await api('POST', `${typedPath}/entries`, { date: today, category: 'Sai loại', amount: 10000, entryKind: 'refund' });
+  const invalidNullKind = await api('PATCH', `/api/entries/${typedDeductionId}`, { entryKind: null });
+  const invalidNegativeDeduction = await api('POST', `${typedPath}/entries`, { date: today, category: 'Sai dấu', amount: -10000, entryKind: 'deduction' });
+  const invalidEdit = await api('PATCH', `/api/entries/${typedDeductionId}`, { unitAmount: -10000 });
+  const invalidFraction = await api('POST', `${typedPath}/entries`, { date: today, category: 'Sai số lẻ', amount: 10000.9, entryKind: 'deduction' });
+  check('loại không hợp lệ/null, tiền âm và VND thập phân đều bị từ chối', [invalidKind, invalidNullKind, invalidNegativeDeduction, invalidEdit, invalidFraction].every((r) => r.status === 400), [invalidKind.json, invalidNullKind.json, invalidNegativeDeduction.json, invalidEdit.json, invalidFraction.json]);
+  const invalidBatch = await api('POST', `${typedPath}/entries`, { date: today, items: [
+    { category: 'Không được lưu lẻ', amount: 10000, entryKind: 'debt' },
+    { category: 'Lỗi nhập', amount: 0, entryKind: 'deduction' },
+  ] });
+  check('batch có một khoản sai không lưu khoản nào', invalidBatch.status === 400 && (await api('GET', typedPath)).json?.entries?.length === 2, invalidBatch.json);
+
+  const keptKind = await api('PATCH', `/api/entries/${typedDeductionId}`, { unitAmount: 20000, quantity: 2 });
+  check('sửa giá không gửi loại vẫn giữ khoản trừ', keptKind.json?.entry?.entryKind === 'deduction' && keptKind.json?.entry?.amount === 40000 && (await api('GET', typedPath)).json?.totals?.unsettled === 60000, keptKind.json);
+  await api('PATCH', `/api/entries/${typedDeductionId}`, { entryKind: 'debt' });
+  check('đổi khoản trừ thành nợ đổi đúng chiều số dư', (await api('GET', typedPath)).json?.totals?.unsettled === 140000);
+  await api('PATCH', `/api/entries/${typedDeductionId}`, { entryKind: 'deduction' });
+
+  const legacyEntry = await fixtureClient.db('so_no_test').collection('entries').insertOne({
+    debtorId: new ObjectId(typedId), date: today, category: 'Khoản âm phiên bản cũ', amount: -5000,
+    note: 'Dữ liệu cũ', createdAt: new Date(), updatedAt: new Date(), deletedAt: null,
+  });
+  const legacyId = legacyEntry.insertedId.toString();
+  const legacyTypedLedger = await api('GET', typedPath);
+  const legacyTypedPublic = await api('GET', typedPublicPath, undefined, { cookie: '' });
+  check('khoản âm cũ trả JSON dương và loại deduction ở cả hai API', [legacyTypedLedger, legacyTypedPublic].every((r) => {
+    const e = r.json?.entries?.find((entry) => entry.id === legacyId);
+    return e?.amount === 5000 && e?.unitAmount === 5000 && e?.entryKind === 'deduction' && r.json?.totals?.unsettled === 55000;
+  }), legacyTypedPublic.json);
+  const normalizedLegacy = await api('PATCH', `/api/entries/${legacyId}`, { note: 'Đã cập nhật' });
+  const legacyStored = await fixtureClient.db('so_no_test').collection('entries').findOne({ _id: legacyEntry.insertedId });
+  check('sửa ghi chú khoản cũ chuẩn hoá lưu dương mà vẫn trừ đúng', normalizedLegacy.json?.entry?.entryKind === 'deduction' && legacyStored?.amount === 5000 && legacyStored?.entryKind === 'deduction' && (await api('GET', typedPath)).json?.totals?.unsettled === 55000, legacyStored);
+
+  const typedPartial = await api('POST', `${typedPath}/settle`, { periodEnd: today, amount: 20000 });
+  const afterTypedPartial = await api('GET', typedPath);
+  check('chốt một phần sau khi trừ: kỳ 55000 nhận 20000 còn nợ 35000', typedPartial.status === 201 && typedPartial.json?.settlement?.periodAmount === 55000 && typedPartial.json?.settlement?.carriedAmount === 35000 && afterTypedPartial.json?.totals?.unsettled === 35000, typedPartial.json);
+  check('khoản chuyển dư luôn là nợ dương và chỉ đọc', afterTypedPartial.json?.entries?.some((e) => e.carryOfSettlementId === typedPartial.json?.settlement?.id && e.entryKind === 'debt' && e.amount === 35000 && e.editable === false), afterTypedPartial.json?.entries);
+  await api('POST', `/api/settlements/${typedPartial.json.settlement.id}`, { reason: 'Kiểm tra hoàn lại khoản trừ' });
+  check('huỷ chốt khôi phục nợ trừ đúng và bỏ khoản chuyển dư', (await api('GET', typedPath)).json?.totals?.unsettled === 55000);
+  await api('DELETE', `/api/entries/${typedDeductionId}`);
+  check('xoá khoản trừ làm số nợ tăng đúng, giữ khoản trừ cũ còn lại', (await api('GET', typedPath)).json?.totals?.unsettled === 95000);
+
+  const credit = await api('POST', '/api/debtors', { name: 'Khoản trừ vượt nợ' });
+  const creditPath = `/api/debtors/${credit.json.debtor.id}`;
+  await api('POST', `${creditPath}/entries`, { date: today, amount: 25000, category: 'Đặt cơm giúp', entryKind: 'deduction' });
+  const creditSettle = await api('POST', `${creditPath}/settle`, { periodEnd: today });
+  check('khoản trừ vượt nợ giữ số dư âm, không cho chốt xóa số dư', creditSettle.status === 400 && (await api('GET', creditPath)).json?.totals?.unsettled === -25000, creditSettle.json);
 
   console.log('\n=== Quên mật khẩu (cần recovery key) ===');
   const noKey = await api('POST', '/api/auth/password', { newPassword: NEW_PASSWORD });
@@ -429,7 +492,6 @@ try {
   server.kill();
   await fixtureClient.close();
   await mongo.stop();
-  restoreEnv();
 }
 
 console.log(`\n${failures === 0 ? '✅ Tất cả kiểm thử API đều đạt' : `❌ ${failures} kiểm thử thất bại`}`);

@@ -1,6 +1,6 @@
 import { getCollections, withTransaction } from '@/lib/db';
 import { ApiError, json, readJson, requireAdmin, requireMutation, route } from '@/lib/http';
-import { checkSettlement, todayInTimeZone, unsettled, watermarkOf } from '@/lib/ledger';
+import { checkSettlement, todayInTimeZone, unsettled, watermarkOf, type LedgerEntry } from '@/lib/ledger';
 import { findDebtorById } from '@/lib/service';
 import { parseAmount, parseString } from '@/lib/validate';
 import type { EntryDoc, SettlementDoc } from '@/lib/types';
@@ -43,7 +43,7 @@ export const GET = route<Context>(async (request, context) => {
       .toArray(),
     entries
       .find({ debtorId: debtor._id, deletedAt: null, date: { $lte: periodEnd } })
-      .project<{ date: string; amount: number; createdAt: Date }>({ date: 1, amount: 1, createdAt: 1 })
+      .project<LedgerEntry>({ date: 1, amount: 1, entryKind: 1, createdAt: 1 })
       .toArray(),
   ]);
 
@@ -54,6 +54,8 @@ export const GET = route<Context>(async (request, context) => {
       periodStart: watermarkOf(existing),
       periodEnd,
       amount: 0,
+      debtTotal: 0,
+      deductionTotal: 0,
       entryCount: 0,
       dayCount: 0,
       code: check.code,
@@ -115,7 +117,7 @@ export const POST = route<Context>(async (request, context) => {
     const rows = await entries
       // Đọc cả sổ để biết sau chốt còn nợ không, kể cả các khoản sau ngày chốt.
       .find({ debtorId: debtor._id, deletedAt: null, date: { $lte: today } }, options)
-      .project<{ date: string; amount: number; createdAt: Date }>({ date: 1, amount: 1, createdAt: 1 })
+      .project<LedgerEntry>({ date: 1, amount: 1, entryKind: 1, createdAt: 1 })
       .toArray();
 
     const check = checkSettlement(rows, existing, periodEndRaw, today);
@@ -166,6 +168,7 @@ export const POST = route<Context>(async (request, context) => {
         unitAmount: carriedAmount,
         quantity: 1,
         entryType: 'single',
+        entryKind: 'debt',
         startDate: null,
         carryOfSettlementId: result.insertedId,
         note: `Còn lại sau chốt ngày ${check.periodEnd} — đã nhận ${vnd(received)}/${vnd(total)}`,

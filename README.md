@@ -37,11 +37,11 @@ npm run seed       # cần .env.local
 ## 2. Kiểm thử
 
 ```bash
-npm test           # 26 test cho lib/ledger.ts (hàm thuần, không cần DB)
+npm test           # hàm tính sổ và kiểm tra Origin (không cần DB)
 npm run test:api   # 50+ check HTTP thật: bật Mongo in-memory + next dev
 ```
 
-`test:api` tự cất `.env.local` đi trong lúc chạy để dùng env của test, xong trả lại.
+`test:api` dùng Mongo tạm riêng và truyền cấu hình test vào process; không sửa `.env.local` hoặc dữ liệu thật.
 
 ## 3. Biến môi trường
 
@@ -70,7 +70,7 @@ GET    /api/debtors/:id?month=YYYY-MM
 PATCH  /api/debtors/:id             { name?, phone?, note?, archived? }
 
 GET    /api/debtors/:id/entries?month=YYYY-MM
-POST   /api/debtors/:id/entries     { date, category, amount, note? }
+POST   /api/debtors/:id/entries     { date, category, amount, entryKind?, note? }
 PATCH  /api/entries/:id
 DELETE /api/entries/:id                                        → soft delete
 
@@ -88,10 +88,20 @@ GET    /api/public/:code?month=YYYY-MM                         → trang công k
 Toàn bộ nằm trong `lib/ledger.ts` (hàm thuần, có test):
 
 - `W` = `periodEnd` của settlement **active** mới nhất; chưa chốt thì `null`.
-- `unsettled = Σ amount` với `deletedAt = null`, `date > W`, `date <= hôm nay (Asia/Ho_Chi_Minh)`.
+- `unsettled = tổng khoản nợ - tổng khoản trừ` trong các khoản chưa chốt, `deletedAt = null`, `date <= hôm nay (Asia/Ho_Chi_Minh)`.
 - Chốt ngày `D`: kỳ `(W, D]`, `W ≤ D ≤ T`, kỳ rỗng thì từ chối.
 - Huỷ chốt: `status = 'void'` + `voidReason`, **không xoá** bản ghi; `W` tự lùi.
 - Mọi tổng đều tính lại từ `entries`; `settlement.amount` chỉ là snapshot lịch sử.
+
+### Khoản nợ và khoản trừ
+
+- `entryKind: 'debt' | 'deduction'` quyết định cộng hay trừ số dư; độc lập với `entryType: 'single' | 'range'` (một ngày/khoảng ngày).
+- Cả hai loại đều nhập `unitAmount` hoặc `amount` **lớn hơn 0**. Backend tính `amount = unitAmount × quantity`; khoản trừ tự mang dấu âm khi cộng tổng. Thiếu loại khi thêm thì mặc định `debt`; khi sửa thì giữ loại cũ. Loại sai, số tiền âm hoặc bằng 0 bị từ chối.
+- Ví dụ nợ 100.000₫ và con nợ đặt đồ ăn giúp 30.000₫: gửi khoản trừ `{ category: 'Đặt đồ ăn giúp', amount: 30000, entryKind: 'deduction' }`; số nợ còn 70.000₫. Các phần tử trong `items` có thể dùng loại khác nhau.
+- JSON của cả API admin và công khai trả `amount`, `unitAmount` dương cùng `entryKind`. Dữ liệu cũ chưa có loại: số âm được hiểu là khoản trừ, số dương là khoản nợ; đọc sổ không cần chạy migration. Sửa khoản cũ tự chuẩn hoá về số dương và loại tường minh.
+- Tổng trả thêm `unsettledDebt`, `unsettledDeduction`, `monthDebt`, `monthDeduction`; admin có `settlePreviewDebt`, `settlePreviewDeduction`. Nhóm ngày và API xem trước chốt có `debtTotal`, `deductionTotal`. `createdTotal` khi thêm khoản là số ròng đã trừ.
+- Khoản trừ vượt nợ giữ nguyên số dư âm, không ép về 0. Không cho chốt số dư âm để tránh mất phần trả trước. Chốt một phần chỉ chuyển phần dư **sau khi trừ** thành khoản nợ; huỷ chốt hoàn lại đúng các khoản ban đầu.
+- Khoản trừ không tự thêm danh mục hoặc đơn giá mặc định vào bộ danh mục nợ.
 - Ngày hẹn trả (`dueDate`) áp cho tổng nợ chưa trả. Chốt hết nợ (số dư ≤ 0)
   tự bỏ hẹn trong cùng transaction; chốt một phần hoặc còn khoản sau ngày chốt
   thì giữ hẹn. Khoản phát sinh mới chỉ có hẹn khi admin đặt lại. Sổ đã tất toán

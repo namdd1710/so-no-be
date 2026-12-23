@@ -45,6 +45,7 @@ for (const doc of docs) {
   const key = [
     doc.debtorId.toString(),
     doc.category,
+    doc.entryKind ?? (doc.amount < 0 ? 'deduction' : 'debt'),
     doc.amount,
     doc.unitAmount ?? doc.amount,
     doc.quantity ?? 1,

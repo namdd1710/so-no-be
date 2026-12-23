@@ -11,15 +11,39 @@
 
 export const TIME_ZONE = 'Asia/Ho_Chi_Minh';
 
+/** Chiều giao dịch độc lập với cách nhập một ngày/khoảng ngày. */
+export type EntryKind = 'debt' | 'deduction';
+
 export type LedgerEntry = {
   date: string; // YYYY-MM-DD
-  amount: number; // số nguyên VND, cho phép âm
+  amount: number; // Độ lớn dương; khoản cũ có thể lưu số âm.
+  entryKind?: EntryKind;
   /**
    * Thời điểm tạo khoản. Cần để biết khoản cùng ngày chốt được tạo TRƯỚC hay
    * SAU lúc chốt — tạo sau thì vẫn là nợ mới, không thuộc kỳ đã chốt.
    */
   createdAt?: Date | string | null;
 };
+
+/** Khoản cũ chưa có loại: số âm là khoản trừ, số dương là khoản nợ. */
+export function entryKindOf(entry: Pick<LedgerEntry, 'amount' | 'entryKind'>): EntryKind {
+  return entry.entryKind ?? (entry.amount < 0 ? 'deduction' : 'debt');
+}
+
+/** Chỉ phép tính số dư dùng dấu; số nhập và JSON luôn là độ lớn dương. */
+export function signedEntryAmount(entry: Pick<LedgerEntry, 'amount' | 'entryKind'>): number {
+  return Math.abs(entry.amount) * (entryKindOf(entry) === 'deduction' ? -1 : 1);
+}
+
+export function entryTotals(entries: Pick<LedgerEntry, 'amount' | 'entryKind'>[]) {
+  let debtTotal = 0;
+  let deductionTotal = 0;
+  for (const entry of entries) {
+    if (entryKindOf(entry) === 'deduction') deductionTotal += Math.abs(entry.amount);
+    else debtTotal += Math.abs(entry.amount);
+  }
+  return { debtTotal, deductionTotal, total: debtTotal - deductionTotal };
+}
 
 export type SettlementLike = {
   periodStart: string | null;
@@ -133,7 +157,7 @@ export function sumRange(entries: LedgerEntry[], watermark: Watermark | null, to
   for (const entry of entries) {
     if (entry.date > to) continue;
     if (isSettledEntry(entry, watermark)) continue;
-    total += entry.amount;
+    total += signedEntryAmount(entry);
   }
   return total;
 }
@@ -239,6 +263,8 @@ export function settleCount(entries: LedgerEntry[], watermark: Watermark | null,
 export type DayGroup<T extends LedgerEntry = LedgerEntry> = {
   date: string;
   total: number;
+  debtTotal: number;
+  deductionTotal: number;
   count: number;
   entries: T[];
 };
@@ -255,7 +281,7 @@ export function groupByDate<T extends LedgerEntry>(entries: T[]): DayGroup<T>[] 
     .sort((a, b) => b[0].localeCompare(a[0]))
     .map(([date, list]) => ({
       date,
-      total: list.reduce((sum, e) => sum + e.amount, 0),
+      ...entryTotals(list),
       count: list.length,
       entries: list,
     }));
@@ -317,7 +343,7 @@ export function paginateDayGroups<T extends LedgerEntry>(
 export function monthTotal(entries: LedgerEntry[], month: string): number {
   let total = 0;
   for (const entry of entries) {
-    if (entry.date.startsWith(month)) total += entry.amount;
+    if (entry.date.startsWith(month)) total += signedEntryAmount(entry);
   }
   return total;
 }
@@ -327,10 +353,10 @@ export type CategoryTotal = { category: string; total: number; count: number };
 /** Tổng theo danh mục, lớn nhất trước. */
 export function totalsByCategory(entries: LedgerEntry[] & { category?: string }[]): CategoryTotal[] {
   const map = new Map<string, { total: number; count: number }>();
-  for (const entry of entries as { category?: string; amount: number }[]) {
+  for (const entry of entries as (LedgerEntry & { category?: string })[]) {
     const key = entry.category?.trim() || 'Khác';
     const bucket = map.get(key) ?? { total: 0, count: 0 };
-    bucket.total += entry.amount;
+    bucket.total += signedEntryAmount(entry);
     bucket.count += 1;
     map.set(key, bucket);
   }
@@ -344,7 +370,7 @@ export function totalsByCategory(entries: LedgerEntry[] & { category?: string }[
 /* ------------------------------------------------------------------ */
 
 export type SettleCheck =
-  | { ok: true; periodStart: string | null; periodEnd: string; amount: number; entryCount: number; dayCount: number }
+  | { ok: true; periodStart: string | null; periodEnd: string; amount: number; debtTotal: number; deductionTotal: number; entryCount: number; dayCount: number }
   | { ok: false; code: string; message: string };
 
 /**
@@ -376,11 +402,14 @@ export function checkSettlement(
   if (entryCount === 0) {
     return { ok: false, code: 'EMPTY_PERIOD', message: 'Không có khoản nào trong kỳ' };
   }
+  const totals = entryTotals(periodEntries);
   return {
     ok: true,
     periodStart: watermark?.date ?? null,
     periodEnd,
-    amount: periodEntries.reduce((sum, entry) => sum + entry.amount, 0),
+    amount: totals.total,
+    debtTotal: totals.debtTotal,
+    deductionTotal: totals.deductionTotal,
     entryCount,
     dayCount: new Set(periodEntries.map((entry) => entry.date)).size,
   };

@@ -1,9 +1,9 @@
 import { getCollections } from '@/lib/db';
 import { ApiError, json, readJson, requireAdmin, requireMutation, route } from '@/lib/http';
-import { MAX_RANGE_DAYS, checkEntryWritable, daysInRange, todayInTimeZone, watermarkCutoff } from '@/lib/ledger';
+import { MAX_RANGE_DAYS, checkEntryWritable, daysInRange, entryTotals, todayInTimeZone, watermarkCutoff, type LedgerEntry } from '@/lib/ledger';
 import { clearSettledDueDate, findDebtorById, loadLedger, rememberCategoryPrices, toObjectId } from '@/lib/service';
-import { parseAmount, parseEntryDate, parseLedgerQuery, parseQuantity, parseString } from '@/lib/validate';
-import type { EntryDoc, EntryType } from '@/lib/types';
+import { parseEntryAmount, parseEntryDate, parseEntryKind, parseLedgerQuery, parseQuantity, parseString } from '@/lib/validate';
+import type { EntryDoc, EntryKind, EntryType } from '@/lib/types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -14,6 +14,7 @@ type Context = { params: Promise<{ id: string }> };
 const MAX_ITEMS = 50;
 
 type ParsedItem = {
+  entryKind: EntryKind;
   category: string;
   quantity: number;
   unitAmount: number;
@@ -88,11 +89,11 @@ export const POST = route<Context>(async (request, context) => {
     const item = (raw ?? {}) as Record<string, unknown>;
     const category = parseString(item.category, { field: `${label}Danh mục`, max: 60, required: true });
     const quantity = parseQuantity(item.quantity);
-    const unitAmount = parseAmount('unitAmount' in item ? item.unitAmount : item.amount);
-    const amount = parseAmount(unitAmount * quantity);
-    if (amount === 0) throw new ApiError(400, 'INVALID_AMOUNT', `${label} số tiền không được bằng 0`);
+    const entryKind = parseEntryKind(item.entryKind);
+    const unitAmount = parseEntryAmount('unitAmount' in item ? item.unitAmount : item.amount);
+    const amount = parseEntryAmount(unitAmount * quantity);
     const note = parseString(item.note, { field: `${label}Ghi chú`, max: 500 });
-    return { category, quantity, unitAmount, amount, note };
+    return { category, entryKind, quantity, unitAmount, amount, note };
   });
 
   const { entries, settlements } = await getCollections();
@@ -120,6 +121,7 @@ export const POST = route<Context>(async (request, context) => {
     date,
     startDate,
     category: item.category,
+    entryKind: item.entryKind,
     amount: item.amount,
     unitAmount: item.unitAmount,
     quantity: item.quantity,
@@ -135,7 +137,7 @@ export const POST = route<Context>(async (request, context) => {
   if (debtor.dueDate && watermark) {
     const existing = await entries
       .find({ debtorId: debtor._id, deletedAt: null, date: { $lte: today } })
-      .project<{ date: string; amount: number; createdAt: Date }>({ date: 1, amount: 1, createdAt: 1 })
+      .project<LedgerEntry>({ date: 1, amount: 1, entryKind: 1, createdAt: 1 })
       .toArray();
     await clearSettledDueDate(debtor, existing, settlementDocs, today);
   }
@@ -143,7 +145,7 @@ export const POST = route<Context>(async (request, context) => {
   const result = await entries.insertMany(docs as EntryDoc[]);
   // Nhớ đơn giá theo danh mục dùng chung để lần sau chọn là tự điền.
   await rememberCategoryPrices(
-    items.map((item) => ({ category: item.category, unitAmount: item.unitAmount })),
+    items.filter((item) => item.entryKind === 'debt').map((item) => ({ category: item.category, unitAmount: item.unitAmount })),
   );
   const created = docs.map((doc, index) => ({
     id: result.insertedIds[index]!.toString(),
@@ -151,15 +153,18 @@ export const POST = route<Context>(async (request, context) => {
     startDate: doc.startDate ?? null,
     endDate: startDate ? doc.date : null,
     category: doc.category,
+    entryKind: doc.entryKind!,
     amount: doc.amount,
     unitAmount: doc.unitAmount ?? doc.amount,
     quantity: doc.quantity ?? 1,
     entryType,
     note: doc.note,
+    carryOfSettlementId: null,
     editable: true,
     createdAt: now.toISOString(),
     updatedAt: now.toISOString(),
   }));
+  const createdTotals = entryTotals(created);
 
   return json(
     {
@@ -167,7 +172,9 @@ export const POST = route<Context>(async (request, context) => {
       entry: created[0],
       entries: created,
       createdCount: created.length,
-      createdTotal: created.reduce((sum, entry) => sum + entry.amount, 0),
+      createdTotal: createdTotals.total,
+      createdDebt: createdTotals.debtTotal,
+      createdDeduction: createdTotals.deductionTotal,
     },
     { status: 201 },
   );

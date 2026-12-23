@@ -1,8 +1,8 @@
 import { getCollections } from '@/lib/db';
 import { ApiError, json, readJson, requireAdmin, requireMutation, route } from '@/lib/http';
-import { checkEntryWritable, isSettledEntry, todayInTimeZone, watermarkCutoff } from '@/lib/ledger';
+import { checkEntryWritable, entryKindOf, isSettledEntry, todayInTimeZone, watermarkCutoff } from '@/lib/ledger';
 import { rememberCategoryPrices, toObjectId } from '@/lib/service';
-import { parseAmount, parseEntryDate, parseQuantity, parseString } from '@/lib/validate';
+import { parseEntryAmount, parseEntryDate, parseEntryKind, parseQuantity, parseString } from '@/lib/validate';
 import type { EntryDoc } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -51,7 +51,13 @@ export const PATCH = route<Context>(async (request, context) => {
 
   const body = await readJson(request);
   const today = todayInTimeZone();
-  const update: Partial<EntryDoc> = { updatedAt: new Date() };
+  // Mỗi lần sửa chuẩn hoá khoản cũ về số dương, nhưng giữ nguyên chiều giao dịch.
+  const update: Partial<EntryDoc> = {
+    updatedAt: new Date(),
+    entryKind: parseEntryKind(body.entryKind, entryKindOf(entry)),
+    amount: Math.abs(entry.amount),
+    unitAmount: Math.abs(entry.unitAmount ?? entry.amount),
+  };
 
   if ('date' in body) {
     const date = parseEntryDate(body.date, today);
@@ -87,13 +93,12 @@ export const PATCH = route<Context>(async (request, context) => {
   if ('amount' in body || 'unitAmount' in body || 'quantity' in body) {
     const onlyAmount = 'amount' in body && !('unitAmount' in body) && !('quantity' in body);
     const unitAmount = onlyAmount
-      ? parseAmount(body.amount)
+      ? parseEntryAmount(body.amount)
       : 'unitAmount' in body
-        ? parseAmount(body.unitAmount)
-        : (entry.unitAmount ?? entry.amount);
+        ? parseEntryAmount(body.unitAmount)
+        : Math.abs(entry.unitAmount ?? entry.amount);
     const quantity = onlyAmount ? 1 : 'quantity' in body ? parseQuantity(body.quantity) : (entry.quantity ?? 1);
-    const amount = parseAmount(unitAmount * quantity);
-    if (amount === 0) throw new ApiError(400, 'INVALID_AMOUNT', 'Số tiền không được bằng 0');
+    const amount = parseEntryAmount(unitAmount * quantity);
     update.unitAmount = unitAmount;
     update.quantity = quantity;
     update.amount = amount;
@@ -105,7 +110,7 @@ export const PATCH = route<Context>(async (request, context) => {
   if (!result) throw new ApiError(404, 'NOT_FOUND', 'Không tìm thấy khoản này');
 
   // Sửa giá/danh mục cũng cập nhật giá mặc định cho lần nhập sau.
-  await rememberCategoryPrices([
+  await rememberCategoryPrices(result.entryKind === 'deduction' ? [] : [
     { category: result.category, unitAmount: result.unitAmount ?? result.amount },
   ]);
 
@@ -114,14 +119,16 @@ export const PATCH = route<Context>(async (request, context) => {
       id: result._id.toString(),
       date: result.date,
       category: result.category,
-      amount: result.amount,
-      unitAmount: result.unitAmount ?? result.amount,
+      amount: Math.abs(result.amount),
+      entryKind: entryKindOf(result),
+      unitAmount: Math.abs(result.unitAmount ?? result.amount),
       quantity: result.quantity ?? 1,
       // Sửa khoản không đổi nguồn tạo — khoản theo khoảng ngày vẫn là `range`.
       entryType: result.entryType ?? 'single',
       startDate: result.startDate ?? null,
       endDate: result.startDate ? result.date : null,
       note: result.note ?? '',
+      carryOfSettlementId: null,
       editable: true,
       createdAt: result.createdAt.toISOString(),
       updatedAt: result.updatedAt.toISOString(),

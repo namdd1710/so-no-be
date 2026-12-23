@@ -9,6 +9,9 @@ import { ObjectId } from 'mongodb';
 import { getCollections } from './db';
 import {
   filterEntriesByLedgerQuery,
+  entriesInRange,
+  entryKindOf,
+  entryTotals,
   groupByDate,
   isSettledEntry,
   settleAmount,
@@ -85,9 +88,10 @@ function toEntryJson(doc: EntryDoc, watermark: Watermark | null): EntryJson {
     id: doc._id.toString(),
     date: doc.date,
     category: doc.category,
-    amount: doc.amount,
+    amount: Math.abs(doc.amount),
+    entryKind: entryKindOf(doc),
     // Khoản cũ (trước khi có số lượng) rơi về đơn giá = tổng, số lượng = 1.
-    unitAmount: doc.unitAmount ?? doc.amount,
+    unitAmount: Math.abs(doc.unitAmount ?? doc.amount),
     quantity: doc.quantity ?? 1,
     entryType: doc.entryType ?? 'single',
     startDate: doc.startDate ?? null,
@@ -145,7 +149,7 @@ export async function clearSettledDueDate(
 
 function summarise(
   debtor: DebtorDoc,
-  entries: { date: string; amount: number; createdAt?: Date | null }[],
+  entries: LedgerEntry[],
   settlements: SettlementDoc[],
   today: string,
 ): DebtorSummary {
@@ -193,20 +197,21 @@ export async function listDebtors(options: ListDebtorsOptions = {}): Promise<Deb
   const [entryRows, settlementRows] = await Promise.all([
     entries
       .find({ debtorId: { $in: ids }, deletedAt: null, date: { $lte: today } })
-      .project<{ debtorId: ObjectId; date: string; amount: number; createdAt: Date }>({
+      .project<LedgerEntry & { debtorId: ObjectId; createdAt: Date }>({
         debtorId: 1,
         date: 1,
         amount: 1,
+        entryKind: 1,
         createdAt: 1,
       })
       .toArray(),
     settlements.find({ debtorId: { $in: ids } }).sort({ periodEnd: 1 }).toArray(),
   ]);
 
-  const entriesByDebtor = new Map<string, { date: string; amount: number; createdAt: Date }[]>();
+  const entriesByDebtor = new Map<string, LedgerEntry[]>();
   for (const row of entryRows) {
     const key = row.debtorId.toString();
-    const item = { date: row.date, amount: row.amount, createdAt: row.createdAt };
+    const item = { date: row.date, amount: row.amount, entryKind: row.entryKind, createdAt: row.createdAt };
     const bucket = entriesByDebtor.get(key);
     if (bucket) bucket.push(item);
     else entriesByDebtor.set(key, [item]);
@@ -396,12 +401,15 @@ export async function loadLedger(debtorId: string, query: LedgerQueryInput = {})
   const allGroups = groupByDate(visibleEntries).map((group) => ({
     date: group.date,
     total: group.total,
+    debtTotal: group.debtTotal,
+    deductionTotal: group.deductionTotal,
     count: group.count,
     entries: group.entries,
   }));
   const { groups, pagination } = paginateDayGroups(allGroups, page, pageSize);
 
-  const filterTotal = filteredDocs.reduce((sum, doc) => sum + doc.amount, 0);
+  const filteredTotals = entryTotals(filteredDocs);
+  const unpaidTotals = entryTotals(entriesInRange(entryDocs, cutoff, today));
 
   // Danh mục lấy từ bộ dùng chung (collection `categories`), không phụ thuộc
   // con nợ — thêm khoản chỉ việc chọn danh mục rồi nhập số lượng.
@@ -421,8 +429,14 @@ export async function loadLedger(debtorId: string, query: LedgerQueryInput = {})
     latestSettlement: latestActiveSettlement(settlementDocs) ? toSettlementJson(latestActiveSettlement(settlementDocs)!) : null,
     totals: {
       unsettled: unsettled(entryDocs, cutoff, today),
+      unsettledDebt: unpaidTotals.debtTotal,
+      unsettledDeduction: unpaidTotals.deductionTotal,
+      monthDebt: filteredTotals.debtTotal,
+      monthDeduction: filteredTotals.deductionTotal,
+      settlePreviewDebt: unpaidTotals.debtTotal,
+      settlePreviewDeduction: unpaidTotals.deductionTotal,
       settled: active.reduce((sum, s) => sum + s.amount, 0),
-      monthTotal: filterTotal,
+      monthTotal: filteredTotals.total,
       unsettledCount: settleCount(entryDocs, cutoff, today),
       settlePreview: settleAmount(entryDocs, cutoff, today),
       settlePreviewCount: settleCount(entryDocs, cutoff, today),
@@ -480,8 +494,9 @@ export async function loadPublicLedger(code: string, query: LedgerQueryInput = {
     id: doc._id.toString(),
     date: doc.date,
     category: doc.category,
-    amount: doc.amount,
-    unitAmount: doc.unitAmount ?? doc.amount,
+    amount: Math.abs(doc.amount),
+    entryKind: entryKindOf(doc),
+    unitAmount: Math.abs(doc.unitAmount ?? doc.amount),
     quantity: doc.quantity ?? 1,
     entryType: doc.entryType ?? 'single',
     startDate: doc.startDate ?? null,
@@ -492,12 +507,15 @@ export async function loadPublicLedger(code: string, query: LedgerQueryInput = {
   const allGroups = groupByDate(entriesJson).map((group) => ({
     date: group.date,
     total: group.total,
+    debtTotal: group.debtTotal,
+    deductionTotal: group.deductionTotal,
     count: group.count,
     entries: group.entries,
   }));
   const { groups, pagination } = paginateDayGroups(allGroups, page, pageSize);
 
-  const filterTotal = filteredDocs.reduce((sum, doc) => sum + doc.amount, 0);
+  const filteredTotals = entryTotals(filteredDocs);
+  const unpaidTotals = entryTotals(entriesInRange(entryDocs, cutoff, today));
 
   const active = settlementDocs.filter((s) => s.status === 'active');
   const latest = latestActiveSettlement(settlementDocs);
@@ -519,9 +537,13 @@ export async function loadPublicLedger(code: string, query: LedgerQueryInput = {
     latestSettlement: latest ? { periodEnd: latest.periodEnd, amount: latest.amount } : null,
     totals: {
       unsettled: unsettled(entryDocs, cutoff, today),
+      unsettledDebt: unpaidTotals.debtTotal,
+      unsettledDeduction: unpaidTotals.deductionTotal,
+      monthDebt: filteredTotals.debtTotal,
+      monthDeduction: filteredTotals.deductionTotal,
       unsettledCount: settleCount(entryDocs, cutoff, today),
       settled: active.reduce((sum, s) => sum + s.amount, 0),
-      monthTotal: filterTotal,
+      monthTotal: filteredTotals.total,
     },
     entries: groups.flatMap((g) => g.entries),
     groups,

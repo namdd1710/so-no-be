@@ -3,7 +3,7 @@
  */
 
 import { ApiError } from './http';
-import { isValidIsoDate, isValidMonth, todayInTimeZone, type LedgerStatus } from './ledger';
+import { isValidIsoDate, isValidMonth, todayInTimeZone, type EntryKind, type LedgerStatus } from './ledger';
 
 export type StringOptions = {
   field: string;
@@ -54,6 +54,22 @@ export function parseAmount(value: unknown): number {
     throw new ApiError(400, 'AMOUNT_TOO_LARGE', 'Số tiền vượt mức cho phép');
   }
   return rounded;
+}
+
+/** Tiền nhập cho cả khoản nợ và khoản trừ phải là số dương. */
+export function parseEntryAmount(value: unknown): number {
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+    throw new ApiError(400, 'INVALID_AMOUNT', 'Số tiền phải là số nguyên VND');
+  }
+  const amount = parseAmount(value);
+  if (amount <= 0) throw new ApiError(400, 'INVALID_AMOUNT', 'Số tiền phải lớn hơn 0; chọn Khoản trừ để giảm nợ');
+  return amount;
+}
+
+export function parseEntryKind(value: unknown, fallback: EntryKind = 'debt'): EntryKind {
+  if (value === undefined) return fallback;
+  if (value === 'debt' || value === 'deduction') return value;
+  throw new ApiError(400, 'INVALID_ENTRY_KIND', 'Loại khoản phải là debt (khoản nợ) hoặc deduction (khoản trừ)');
 }
 
 /**

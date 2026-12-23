@@ -5,6 +5,8 @@
  */
 
 import type { ObjectId } from 'mongodb';
+import type { EntryKind } from './ledger';
+export type { EntryKind } from './ledger';
 
 /** Cách một khoản được tạo ra — để phân biệt khoản lẻ và khoản theo khoảng ngày. */
 export type EntryType = 'single' | 'range';
@@ -34,7 +36,9 @@ export type EntryDoc = {
   date: string; // YYYY-MM-DD
   category: string;
   /** Tổng = unitAmount × quantity (đây là số mọi phép tính sổ dùng). */
-  amount: number; // số nguyên VND, cho phép âm
+  amount: number; // Độ lớn nguyên dương; dữ liệu cũ có thể là số âm.
+  /** Khoản nợ cộng vào số dư; khoản trừ giảm số dư. Thiếu loại thì suy từ dấu cũ. */
+  entryKind?: EntryKind;
   /** Đơn giá nhập vào (×1). Khoản cũ chưa có field này → coi như = amount. */
   unitAmount?: number;
   /** Số lượng. Khoản cũ chưa có → coi như 1. */
@@ -108,6 +112,7 @@ export type EntryJson = {
   category: string;
   /** Tổng của khoản = unitAmount × quantity. */
   amount: number;
+  entryKind: EntryKind;
   /** Đơn giá nhập vào (không nhân số lượng). */
   unitAmount: number;
   /** Số lượng (≥ 1). */
@@ -144,6 +149,12 @@ export type SettlementJson = {
 };
 
 export type LedgerTotals = {
+  unsettledDebt: number;
+  unsettledDeduction: number;
+  monthDebt: number;
+  monthDeduction: number;
+  settlePreviewDebt: number;
+  settlePreviewDeduction: number;
   /** Tổng chưa thanh toán (date > W, date <= today). */
   unsettled: number;
   /** Tổng đã chốt (Σ settlement active.amount — chỉ để hiển thị lịch sử). */
@@ -239,7 +250,7 @@ export type LedgerResponse = {
   latestSettlement: SettlementJson | null;
   totals: LedgerTotals;
   entries: EntryJson[];
-  groups: { date: string; total: number; count: number; entries: EntryJson[] }[];
+  groups: { date: string; total: number; debtTotal: number; deductionTotal: number; count: number; entries: EntryJson[] }[];
   settlements: SettlementJson[];
   month: string | null;
   status: 'unsettled' | 'settled' | 'all';
@@ -258,7 +269,7 @@ export type PublicLedgerResponse = {
   today: string;
   watermark: string | null;
   latestSettlement: { periodEnd: string; amount: number } | null;
-  totals: { unsettled: number; unsettledCount: number; settled: number; monthTotal: number };
+  totals: { unsettled: number; unsettledDebt: number; unsettledDeduction: number; monthDebt: number; monthDeduction: number; unsettledCount: number; settled: number; monthTotal: number };
   /** Ngày sớm nhất của phần còn nợ — mốc "trả nợ từ ngày" khi chuyển khoản. */
   debtFrom: string | null;
   /** Lời báo đã chuyển khoản của chính con nợ này (kèm phản hồi của chủ nợ). */
@@ -276,6 +287,7 @@ export type PublicLedgerResponse = {
     date: string;
     category: string;
     amount: number;
+    entryKind: EntryKind;
     unitAmount: number;
     quantity: number;
     entryType: EntryType;
@@ -286,12 +298,15 @@ export type PublicLedgerResponse = {
   groups: {
     date: string;
     total: number;
+    debtTotal: number;
+    deductionTotal: number;
     count: number;
     entries: {
       id: string;
       date: string;
       category: string;
       amount: number;
+      entryKind: EntryKind;
       unitAmount: number;
       quantity: number;
       entryType: EntryType;

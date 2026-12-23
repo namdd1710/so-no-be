@@ -11,6 +11,9 @@ import {
   countRange,
   dateRangeList,
   daysInRange,
+  entriesInRange,
+  entryKindOf,
+  entryTotals,
   filterEntriesByLedgerQuery,
   groupByDate,
   isSettledEntry,
@@ -19,15 +22,61 @@ import {
   monthTotal,
   paginateDayGroups,
   settleAmount,
+  signedEntryAmount,
   todayInTimeZone,
   unsettled,
   watermarkCutoff,
   watermarkOf,
   totalsByCategory,
 } from '../lib/ledger.ts';
+import type { LedgerEntry } from '../lib/ledger.ts';
 
 type E = { date: string; amount: number };
 type S = { periodStart: string | null; periodEnd: string; amount: number; entryCount: number; status: 'active' | 'void' };
+
+describe('khoản nợ và khoản trừ', () => {
+  const entries: (LedgerEntry & { category: string })[] = [
+    { date: '2026-11-01', category: 'Bữa ăn', amount: 100000, entryKind: 'debt' },
+    { date: '2026-11-02', category: 'Bữa ăn', amount: 30000, entryKind: 'deduction' },
+    { date: '2026-11-02', category: 'Bữa ăn', amount: -5000 },
+  ];
+
+  it('số dương của khoản trừ tự giảm nợ trong mọi phép tính', () => {
+    assert.equal(unsettled(entries, null, '2026-11-10'), 65000);
+    assert.equal(settleAmount(entries, null, '2026-11-10'), 65000);
+    assert.equal(monthTotal(entries, '2026-11'), 65000);
+    assert.deepEqual(totalsByCategory(entries), [{ category: 'Bữa ăn', total: 65000, count: 3 }]);
+    assert.deepEqual(entryTotals(entries), { debtTotal: 100000, deductionTotal: 35000, total: 65000 });
+    const groups = groupByDate(entries);
+    assert.equal(groups[0].total, -35000);
+    assert.equal(groups[0].deductionTotal, 35000);
+    assert.equal(groups[0].debtTotal, 0);
+  });
+
+  it('khoản cũ suy loại từ dấu, loại tường minh quyết định dấu và không trừ hai lần', () => {
+    assert.equal(entryKindOf({ amount: -10000 }), 'deduction');
+    assert.equal(entryKindOf({ amount: 10000 }), 'debt');
+    assert.equal(signedEntryAmount({ amount: -10000, entryKind: 'deduction' }), -10000);
+    assert.equal(signedEntryAmount({ amount: -10000, entryKind: 'debt' }), 10000);
+  });
+
+  it('kỳ chốt chứa tổng nợ, tổng trừ, và số thực phải nhận', () => {
+    const check = checkSettlement(entries, [], '2026-11-10', '2026-11-10');
+    assert.equal(check.ok, true);
+    if (!check.ok) return;
+    assert.equal(check.amount, 65000);
+    assert.equal(check.debtTotal, 100000);
+    assert.equal(check.deductionTotal, 35000);
+    assert.equal(check.entryCount, 3);
+  });
+
+  it('phân rã số chưa trả tôn trọng kỳ đã chốt và bỏ khoản tương lai', () => {
+    const withFuture: LedgerEntry[] = [...entries, { date: '2026-11-11', amount: 500000, entryKind: 'deduction' }];
+    const remaining = entriesInRange(withFuture, { date: '2026-11-01', at: null }, '2026-11-10');
+    assert.deepEqual(entryTotals(remaining), { debtTotal: 0, deductionTotal: 35000, total: -35000 });
+    assert.equal(unsettled(withFuture, { date: '2026-11-01', at: null }, '2026-11-10'), -35000);
+  });
+});
 
 const TODAY = '2026-11-10';
 const ENTRIES: E[] = [
