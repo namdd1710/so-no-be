@@ -2,7 +2,7 @@ import { getCollections } from '@/lib/db';
 import { ApiError, json, readJson, requireAdmin, requireMutation, route } from '@/lib/http';
 import { checkEntryWritable, entryKindOf, isSettledEntry, todayInTimeZone, watermarkCutoff } from '@/lib/ledger';
 import { rememberCategoryPrices, toObjectId } from '@/lib/service';
-import { parseEntryAmount, parseEntryDate, parseEntryKind, parseQuantity, parseString } from '@/lib/validate';
+import { parseEntryAmount, parseEntryDate, parseEntryKind, parseEntryMoney, parseQuantity, parseString } from '@/lib/validate';
 import type { EntryDoc } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -92,14 +92,16 @@ export const PATCH = route<Context>(async (request, context) => {
   // `amount` thì coi đó là đơn giá với số lượng 1. Tổng luôn được tính lại.
   if ('amount' in body || 'unitAmount' in body || 'quantity' in body) {
     const onlyAmount = 'amount' in body && !('unitAmount' in body) && !('quantity' in body);
-    const unitAmount = onlyAmount
-      ? parseEntryAmount(body.amount)
+    const moneyInput = onlyAmount
+      ? body.amount
       : 'unitAmount' in body
-        ? parseEntryAmount(body.unitAmount)
+        ? body.unitAmount
         : Math.abs(entry.unitAmount ?? entry.amount);
+    const { unitAmount, entryKind } = parseEntryMoney(moneyInput, body.entryKind, entryKindOf(entry));
     const quantity = onlyAmount ? 1 : 'quantity' in body ? parseQuantity(body.quantity) : (entry.quantity ?? 1);
     const amount = parseEntryAmount(unitAmount * quantity);
     update.unitAmount = unitAmount;
+    update.entryKind = entryKind;
     update.quantity = quantity;
     update.amount = amount;
   }

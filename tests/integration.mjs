@@ -12,7 +12,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-const PORT = 3101;
+const PORT = Number(process.env.SO_NO_TEST_PORT ?? 3101);
 const BASE = `http://127.0.0.1:${PORT}`;
 const ORIGIN = 'http://localhost:3000';
 const PASSWORD = 'matkhau-test-123';
@@ -165,8 +165,8 @@ try {
   const zero = await api('POST', `/api/debtors/${debtor.id}/entries`, { date: today, category: 'Zero', amount: 0 });
   check('số tiền 0 → 400', zero.status === 400, zero.json);
 
-  const negative = await api('POST', `/api/debtors/${debtor.id}/entries`, { date: today, category: 'Trả trước', amount: -20000 });
-  check('số nhập âm bị từ chối → 400', negative.status === 400, negative.json);
+  const negative = await api('POST', `/api/debtors/${debtor.id}/entries`, { date: today, category: 'Trả trước', amount: -20000, entryKind: 'debt' });
+  check('client có loại tường minh nhập âm bị từ chối → 400', negative.status === 400, negative.json);
   const deduction = await api('POST', `/api/debtors/${debtor.id}/entries`, { date: today, category: 'Trả trước', amount: 20000, entryKind: 'deduction' });
   check('khoản trừ nhập số dương → 201', deduction.status === 201 && deduction.json?.entry?.amount === 20000 && deduction.json?.entry?.entryKind === 'deduction', deduction.json);
   check('tổng tạo khoản trừ tự mang dấu âm', deduction.json?.createdTotal === -20000 && deduction.json?.createdDeduction === 20000, deduction.json);
@@ -406,7 +406,7 @@ try {
   const invalidKind = await api('POST', `${typedPath}/entries`, { date: today, category: 'Sai loại', amount: 10000, entryKind: 'refund' });
   const invalidNullKind = await api('PATCH', `/api/entries/${typedDeductionId}`, { entryKind: null });
   const invalidNegativeDeduction = await api('POST', `${typedPath}/entries`, { date: today, category: 'Sai dấu', amount: -10000, entryKind: 'deduction' });
-  const invalidEdit = await api('PATCH', `/api/entries/${typedDeductionId}`, { unitAmount: -10000 });
+  const invalidEdit = await api('PATCH', `/api/entries/${typedDeductionId}`, { unitAmount: -10000, entryKind: 'deduction' });
   const invalidFraction = await api('POST', `${typedPath}/entries`, { date: today, category: 'Sai số lẻ', amount: 10000.9, entryKind: 'deduction' });
   check('loại không hợp lệ/null, tiền âm và VND thập phân đều bị từ chối', [invalidKind, invalidNullKind, invalidNegativeDeduction, invalidEdit, invalidFraction].every((r) => r.status === 400), [invalidKind.json, invalidNullKind.json, invalidNegativeDeduction.json, invalidEdit.json, invalidFraction.json]);
   const invalidBatch = await api('POST', `${typedPath}/entries`, { date: today, items: [
@@ -450,6 +450,49 @@ try {
   await api('POST', `${creditPath}/entries`, { date: today, amount: 25000, category: 'Đặt cơm giúp', entryKind: 'deduction' });
   const creditSettle = await api('POST', `${creditPath}/settle`, { periodEnd: today });
   check('khoản trừ vượt nợ giữ số dư âm, không cho chốt xóa số dư', creditSettle.status === 400 && (await api('GET', creditPath)).json?.totals?.unsettled === -25000, creditSettle.json);
+
+  console.log('\n=== Tương thích khoản trừ từ client cũ ===');
+  const oldClient = await api('POST', '/api/debtors', { name: 'Client cũ chưa có loại khoản' });
+  const oldId = oldClient.json.debtor.id;
+  const oldPath = `/api/debtors/${oldId}`;
+  const screenshotPayload = await api('POST', `${oldPath}/entries`, { date: today, items: [
+    { category: 'Đặt đồ ăn', unitAmount: -34000, quantity: 1, note: '' },
+  ] });
+  const oldEntryId = screenshotPayload.json?.entry?.id;
+  check('payload client cũ unitAmount -34000, quantity 1 không có loại được chấp nhận',
+    screenshotPayload.status === 201 && screenshotPayload.json?.entry?.entryKind === 'deduction' && screenshotPayload.json?.entry?.amount === 34000 && screenshotPayload.json?.entry?.unitAmount === 34000 && screenshotPayload.json?.createdTotal === -34000, screenshotPayload.json);
+  const oldStored = await fixtureClient.db('so_no_test').collection('entries').findOne({ _id: new ObjectId(oldEntryId) });
+  check('client cũ vẫn lưu số dương và loại tường minh trong DB', oldStored?.entryKind === 'deduction' && oldStored?.amount === 34000 && oldStored?.unitAmount === 34000, oldStored);
+  const oldSingle = await api('POST', `${oldPath}/entries`, { date: today, category: 'Giảm nợ client rất cũ', amount: '-5.000' });
+  check('thêm đơn khoản legacy amount chuỗi âm có dấu phân cách', oldSingle.status === 201 && oldSingle.json?.entry?.entryKind === 'deduction' && oldSingle.json?.entry?.amount === 5000, oldSingle.json);
+  const oldRange = await api('POST', `${oldPath}/entries`, { fromDate: yesterday, toDate: today, items: [
+    { category: 'Nợ client cũ', unitAmount: 50000, quantity: 2 },
+    { category: 'Trừ client cũ', unitAmount: -10000, quantity: 2 },
+    { category: 'Trừ client mới', unitAmount: 10000, quantity: 1, entryKind: 'deduction' },
+  ] });
+  check('khoảng ngày trộn nợ/trừ legacy và trừ có loại tính đúng 70000', oldRange.status === 201 && oldRange.json?.createdTotal === 70000 && oldRange.json?.entries?.every((e) => e.entryType === 'range' && e.amount > 0), oldRange.json);
+  const oldPublic = await api('GET', `/api/public/${oldClient.json.debtor.accessCode}`, undefined, { cookie: '' });
+  check('admin/public tính tổng legacy -34000 -5000 +70000 = 31000',
+    (await api('GET', oldPath)).json?.totals?.unsettled === 31000 && oldPublic.json?.totals?.unsettled === 31000 && oldPublic.json?.entries?.every((e) => e.amount > 0 && ['debt', 'deduction'].includes(e.entryKind)), oldPublic.json?.totals);
+
+  const oldDebtId = oldRange.json.entries[0].id;
+  const oldPatch = await api('PATCH', `/api/entries/${oldDebtId}`, { unitAmount: -12000, quantity: 2 });
+  check('PATCH legacy âm không có loại đổi nợ thành khoản trừ dương', oldPatch.status === 200 && oldPatch.json?.entry?.entryKind === 'deduction' && oldPatch.json?.entry?.unitAmount === 12000 && oldPatch.json?.entry?.amount === 24000, oldPatch.json);
+  const oldPositivePatch = await api('PATCH', `/api/entries/${oldDebtId}`, { unitAmount: 13000 });
+  check('PATCH dương thiếu loại giữ khoản trừ hiện tại', oldPositivePatch.status === 200 && oldPositivePatch.json?.entry?.entryKind === 'deduction' && oldPositivePatch.json?.entry?.amount === 26000, oldPositivePatch.json);
+  const oldNotePatch = await api('PATCH', `/api/entries/${oldDebtId}`, { note: 'Đổi ghi chú' });
+  const oldQuantityPatch = await api('PATCH', `/api/entries/${oldDebtId}`, { quantity: 3 });
+  check('PATCH ghi chú hoặc số lượng giữ chiều khoản trừ', oldNotePatch.json?.entry?.entryKind === 'deduction' && oldNotePatch.json?.entry?.amount === 26000 && oldQuantityPatch.json?.entry?.entryKind === 'deduction' && oldQuantityPatch.json?.entry?.amount === 39000, oldQuantityPatch.json);
+  const oldAmountPatch = await api('PATCH', `/api/entries/${oldDebtId}`, { amount: '-14.000' });
+  check('PATCH legacy amount âm chuẩn hoá dương, số lượng 1', oldAmountPatch.status === 200 && oldAmountPatch.json?.entry?.entryKind === 'deduction' && oldAmountPatch.json?.entry?.amount === 14000 && oldAmountPatch.json?.entry?.quantity === 1, oldAmountPatch.json);
+
+  const invalidOldZero = await api('POST', `${oldPath}/entries`, { date: today, category: '0 legacy', unitAmount: 0 });
+  const invalidOldFraction = await api('POST', `${oldPath}/entries`, { date: today, category: 'Lẻ legacy', unitAmount: -34000.5 });
+  const invalidOldMax = await api('POST', `${oldPath}/entries`, { date: today, category: 'Vượt trần legacy', unitAmount: -1000000000001 });
+  const invalidOldProduct = await api('POST', `${oldPath}/entries`, { date: today, category: 'Tổng vượt trần legacy', unitAmount: -1000000000000, quantity: 2 });
+  const explicitNegativeDebt = await api('PATCH', `/api/entries/${oldEntryId}`, { unitAmount: -34000, entryKind: 'debt' });
+  const explicitNegativeDeduction = await api('PATCH', `/api/entries/${oldEntryId}`, { unitAmount: -34000, entryKind: 'deduction' });
+  check('tương thích legacy vẫn chặn 0, số lẻ, vượt trần và tiền âm khi có loại', [invalidOldZero, invalidOldFraction, invalidOldMax, invalidOldProduct, explicitNegativeDebt, explicitNegativeDeduction].every((r) => r.status === 400), [invalidOldZero.json, invalidOldFraction.json, invalidOldMax.json, invalidOldProduct.json, explicitNegativeDebt.json, explicitNegativeDeduction.json]);
 
   console.log('\n=== Quên mật khẩu (cần recovery key) ===');
   const noKey = await api('POST', '/api/auth/password', { newPassword: NEW_PASSWORD });

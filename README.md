@@ -96,7 +96,8 @@ Toàn bộ nằm trong `lib/ledger.ts` (hàm thuần, có test):
 ### Khoản nợ và khoản trừ
 
 - `entryKind: 'debt' | 'deduction'` quyết định cộng hay trừ số dư; độc lập với `entryType: 'single' | 'range'` (một ngày/khoảng ngày).
-- Cả hai loại đều nhập `unitAmount` hoặc `amount` **lớn hơn 0**. Backend tính `amount = unitAmount × quantity`; khoản trừ tự mang dấu âm khi cộng tổng. Thiếu loại khi thêm thì mặc định `debt`; khi sửa thì giữ loại cũ. Loại sai, số tiền âm hoặc bằng 0 bị từ chối.
+- Client mới nhập `unitAmount` hoặc `amount` **lớn hơn 0** và gửi loại rõ ràng. Backend tính `amount = unitAmount × quantity`; khoản trừ tự mang dấu âm khi cộng tổng. Khi đã gửi `entryKind`, số tiền âm hoặc bằng 0 và loại sai bị từ chối.
+- Tương thích client cũ chưa gửi `entryKind`: tiền âm được hiểu là khoản trừ và lưu thành số dương cùng `entryKind: 'deduction'`, kể cả thêm nhiều khoản/theo khoảng ngày. Tiền dương khi thêm mặc định là khoản nợ; khi sửa giữ loại hiện có. Sửa ghi chú hoặc số lượng cũng giữ loại. JSON luôn trả tiền dương cùng loại tường minh.
 - Ví dụ nợ 100.000₫ và con nợ đặt đồ ăn giúp 30.000₫: gửi khoản trừ `{ category: 'Đặt đồ ăn giúp', amount: 30000, entryKind: 'deduction' }`; số nợ còn 70.000₫. Các phần tử trong `items` có thể dùng loại khác nhau.
 - JSON của cả API admin và công khai trả `amount`, `unitAmount` dương cùng `entryKind`. Dữ liệu cũ chưa có loại: số âm được hiểu là khoản trừ, số dương là khoản nợ; đọc sổ không cần chạy migration. Sửa khoản cũ tự chuẩn hoá về số dương và loại tường minh.
 - Tổng trả thêm `unsettledDebt`, `unsettledDeduction`, `monthDebt`, `monthDeduction`; admin có `settlePreviewDebt`, `settlePreviewDeduction`. Nhóm ngày và API xem trước chốt có `debtTotal`, `deductionTotal`. `createdTotal` khi thêm khoản là số ròng đã trừ.

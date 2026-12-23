@@ -2,7 +2,7 @@ import { getCollections } from '@/lib/db';
 import { ApiError, json, readJson, requireAdmin, requireMutation, route } from '@/lib/http';
 import { MAX_RANGE_DAYS, checkEntryWritable, daysInRange, entryTotals, todayInTimeZone, watermarkCutoff, type LedgerEntry } from '@/lib/ledger';
 import { clearSettledDueDate, findDebtorById, loadLedger, rememberCategoryPrices, toObjectId } from '@/lib/service';
-import { parseEntryAmount, parseEntryDate, parseEntryKind, parseLedgerQuery, parseQuantity, parseString } from '@/lib/validate';
+import { parseEntryAmount, parseEntryDate, parseEntryMoney, parseLedgerQuery, parseQuantity, parseString } from '@/lib/validate';
 import type { EntryDoc, EntryKind, EntryType } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -89,8 +89,7 @@ export const POST = route<Context>(async (request, context) => {
     const item = (raw ?? {}) as Record<string, unknown>;
     const category = parseString(item.category, { field: `${label}Danh mục`, max: 60, required: true });
     const quantity = parseQuantity(item.quantity);
-    const entryKind = parseEntryKind(item.entryKind);
-    const unitAmount = parseEntryAmount('unitAmount' in item ? item.unitAmount : item.amount);
+    const { entryKind, unitAmount } = parseEntryMoney('unitAmount' in item ? item.unitAmount : item.amount, item.entryKind);
     const amount = parseEntryAmount(unitAmount * quantity);
     const note = parseString(item.note, { field: `${label}Ghi chú`, max: 500 });
     return { category, entryKind, quantity, unitAmount, amount, note };

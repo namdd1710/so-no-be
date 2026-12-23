@@ -72,6 +72,23 @@ export function parseEntryKind(value: unknown, fallback: EntryKind = 'debt'): En
   throw new ApiError(400, 'INVALID_ENTRY_KIND', 'Loại khoản phải là debt (khoản nợ) hoặc deduction (khoản trừ)');
 }
 
+/** Client cũ gửi tiền âm mà không có loại: chuẩn hoá thành khoản trừ dương. */
+export function parseEntryMoney(
+  value: unknown,
+  kind?: unknown,
+  fallbackKind: EntryKind = 'debt',
+): { unitAmount: number; entryKind: EntryKind } {
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+    throw new ApiError(400, 'INVALID_AMOUNT', 'Số tiền phải là số nguyên VND');
+  }
+  const amount = parseAmount(value);
+  const entryKind = parseEntryKind(kind, fallbackKind);
+  if (kind === undefined && amount < 0) {
+    return { unitAmount: parseEntryAmount(Math.abs(amount)), entryKind: 'deduction' };
+  }
+  return { unitAmount: parseEntryAmount(amount), entryKind };
+}
+
 /**
  * Số lượng của một khoản ("3 suất cơm"): số nguyên 1..1000.
  * Không truyền → 1, để dữ liệu cũ và client cũ vẫn gửi được.
